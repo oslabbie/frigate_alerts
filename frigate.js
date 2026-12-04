@@ -13,6 +13,9 @@ const MIN_BUFFER_SIZE = 1024; // 1KB — anything smaller is likely an error res
 // Matches Frigate's record pre_capture/post_capture so the clip has context.
 const CLIP_PRE_SECONDS = Number(process.env.CLIP_PRE_SECONDS ?? 5);
 const CLIP_POST_SECONDS = Number(process.env.CLIP_POST_SECONDS ?? 5);
+// The longest clip an alert gets. A review can stay open for hours (a parked
+// car), and its whole clip would be far too big to download and send.
+const CLIP_MAX_SECONDS = Number(process.env.CLIP_MAX_SECONDS ?? 180);
 
 /**
  * Retry an async function with increasing delays
@@ -51,21 +54,28 @@ async function fetchEvents(params = {}) {
 }
 
 /**
+ * The clip's [start, end] in Unix seconds for an event.
+ *
+ * Padded either side: Frigate's clip route returns EXACTLY the range asked for
+ * (record.pre_capture/post_capture govern what is retained, not what this route
+ * serves), so without it a 2s detection yields a 2s clip and an instantaneous
+ * one a single frame. At most CLIP_MAX_SECONDS long, from the start.
+ * @param {Object} event - start_time, and end_time when known
+ * @returns {[number, number]}
+ */
+function clipWindow(event) {
+    const start = Math.max(0, event.start_time - CLIP_PRE_SECONDS);
+    const end = (event.end_time || event.start_time + 10) + CLIP_POST_SECONDS;
+    return [start, Math.min(end, start + CLIP_MAX_SECONDS)];
+}
+
+/**
  * Download video clip for an event
  * @param {Object} event
  * @returns {Promise<Buffer>}
  */
 async function downloadVideo(event) {
-    if (!event.end_time) {
-        event.end_time = event.start_time + 10;
-    }
-    // Pad the requested window. This endpoint returns EXACTLY the time range
-    // asked for - Frigate's record.pre_capture/post_capture govern what is
-    // retained, not what this route serves. Without padding a 2s detection
-    // yields a 2s clip, and an instantaneous one yields a single frame.
-    const start = Math.max(0, event.start_time - CLIP_PRE_SECONDS);
-    const end = event.end_time + CLIP_POST_SECONDS;
-    const url = `${FRIGATE_API_URL}/${event.camera}/start/${start}/end/${end}/clip.mp4`;
+    const url = `${FRIGATE_API_URL}/${event.camera}/start/${clipWindow(event).join("/end/")}/clip.mp4`;
     const response = await axios.get(url, { responseType: "arraybuffer" });
     return Buffer.from(response.data, "binary");
 }
@@ -210,6 +220,7 @@ async function triggerWebhook(event) {
 }
 
 module.exports = {
+    clipWindow,
     fetchEvents,
     getMediaDownloaders,
     getFirstLookDownloaders,
