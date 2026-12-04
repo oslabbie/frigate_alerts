@@ -470,14 +470,18 @@ function shutdown() {
     process.exit(0);
 }
 
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+// Start the service (not when a test loads this file for its functions)
+if (require.main === module) {
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
 
-// Start the service
-setReloadConfigFn(reloadConfig);
-startServer(config.server_port);
-printConfigSummary();
-catchUpMissedEvents().then(() => {
-    connect(MQTT_CONFIG, MQTT_CONFIG.source === "reviews" ? handleMqttReview : handleMqttEvent);
-    console.log("🚀 Frigate event listener started (MQTT mode)\n");
-});
+    setReloadConfigFn(reloadConfig);
+    startServer(config.server_port);
+    printConfigSummary();
+    catchUpMissedEvents().then(() => {
+        connect(MQTT_CONFIG, MQTT_CONFIG.source === "reviews" ? handleMqttReview : handleMqttEvent);
+        console.log("🚀 Frigate event listener started (MQTT mode)\n");
+    });
+}
+
+module.exports = { processEvent, handleMqttReview, handleMqttEvent, ends };
