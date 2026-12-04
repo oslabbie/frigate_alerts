@@ -116,6 +116,21 @@ test("a second wait for the same id (an update) starts no second timer", async (
     assert.deepEqual(calls, [["timeout", "f"]]);
 });
 
+test("an update before the timeout: the clip so far is made from the newer event", async () => {
+    const seen = [];
+    const { w } = waiter({
+        onTimeout: async (event) => {
+            seen.push(event.detection_count);
+            return [];
+        },
+    });
+    w.wait({ id: "h", detection_count: 1 });
+    await sleep(10);
+    w.wait({ id: "h", detection_count: 2 });
+    await sleep(45);
+    assert.deepEqual(seen, [2]);
+});
+
 test("an end for something never waited for is unknown", () => {
     const { w } = waiter();
     assert.equal(w.end({ id: "nope" }), "unknown");

@@ -24,18 +24,29 @@
  * @param {(msg: string) => void} [opts.log]
  */
 function createEndWaiter({ timeoutMs, lateWindowMs, mediaDelayMs, onTimeout, onLateEnd, log = console.log }) {
-    // id -> { timer }: opened, waiting for "end"
+    // id -> { event, timer }: opened, waiting for "end"; event is the latest message's
     const waiting = new Map();
     // id -> { sent: Promise<handles>, expiry }: timed out, clip so far sent or on its way
     const timedOut = new Map();
 
-    /** Start waiting for this event's "end"; a second call for the same id does nothing. */
+    /**
+     * Start waiting for this event's "end". A later call for the same id (an "update")
+     * keeps the timer and only takes the newer event, so the clip so far is captioned
+     * with what is known at the timeout (objects, detections).
+     */
     function wait(event) {
-        if (waiting.has(event.id) || timedOut.has(event.id)) return;
-        const timer = setTimeout(() => {
+        const already = waiting.get(event.id);
+        if (already) {
+            already.event = event;
+            return;
+        }
+        if (timedOut.has(event.id)) return;
+        const entry = { event, timer: null };
+        entry.timer = setTimeout(() => {
             waiting.delete(event.id);
+            const latest = entry.event;
             const sent = Promise.resolve()
-                .then(() => onTimeout(event))
+                .then(() => onTimeout(latest))
                 .catch((e) => {
                     log(`❌ Clip so far failed for ${event.id}: ${e.message}`);
                     return [];
@@ -44,7 +55,7 @@ function createEndWaiter({ timeoutMs, lateWindowMs, mediaDelayMs, onTimeout, onL
             if (expiry.unref) expiry.unref();
             timedOut.set(event.id, { sent, expiry });
         }, timeoutMs);
-        waiting.set(event.id, { timer });
+        waiting.set(event.id, entry);
     }
 
     /**

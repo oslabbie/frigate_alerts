@@ -1,0 +1,9 @@
+{
+    "frigate_api_url": "http://127.0.0.1:1/api",
+    "telegram_bot_token": "test-not-a-token",
+    "media_ready_delay_seconds": 5,
+    "mqtt": { "host": "mqtt://127.0.0.1:1", "source": "reviews", "review_severities": ["alert"] },
+    "default_schedule": { "start_time": "00:00", "end_time": "23:59", "always_send": true },
+    "groups": { "test": { "chat_id": "-1", "enabled": true } },
+    "default_groups": ["test"]
+}
