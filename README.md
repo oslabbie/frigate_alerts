@@ -527,8 +527,13 @@ Frigate detects object
 ```
 
 - **Short events** (object detected and leaves): full video clip
-- **Long events**: if `"end"` doesn't arrive in 60s, sends with snapshot
-- **On startup**: catches events from the last 5 minutes via the HTTP API
+- **Long events**: if `"end"` doesn't arrive in 60s, the clip so far goes out (from the start up to
+  now). Frigate sends a review's `"end"` about 40 s after its last activity, so anything over ~20 s
+  takes this path. When the `"end"` comes later (up to 6 h), the same message's clip is replaced with
+  the whole event's; if that clip can't be had, the clip so far stays.
+- **Clip length**: 5 s either side of the event (`CLIP_PRE_SECONDS`, `CLIP_POST_SECONDS`), at most
+  180 s (`CLIP_MAX_SECONDS`), so a review open for hours doesn't make a huge download.
+- **On startup**: catches events from the last 90 s via the HTTP API (`CATCH_UP_SECONDS`)
 
 ---
 

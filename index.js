@@ -25,15 +25,34 @@ const {
 const { connect, disconnect } = require("./mqtt");
 const snooze = require("./snooze");
 const { startServer, setReloadConfigFn } = require("./server");
+const { createEndWaiter } = require("./ends");
 
 const processedEvents = new Set();
-const pendingEvents = new Map();
 // event id -> Promise<handles[]> for the snapshot posted the instant the review
 // opened. Held as a promise so a review that closes fast still waits for the
 // send to finish rather than posting a second message.
 const firstLookSends = new Map();
 const MAX_PROCESSED_EVENTS = 1000;
 const EVENT_END_TIMEOUT_MS = 60000;
+// A review's "end" can come hours after it opened (a parked car); past this its
+// clip so far stays as the alert's clip.
+const LATE_END_WINDOW_MS = 6 * 60 * 60 * 1000;
+
+// Waits for each alert's "end" (see ends.js). One that doesn't come in time gets
+// the clip so far, replaced with the whole event's when its "end" comes later.
+const ends = createEndWaiter({
+    timeoutMs: EVENT_END_TIMEOUT_MS,
+    lateWindowMs: LATE_END_WINDOW_MS,
+    mediaDelayMs: MEDIA_READY_DELAY_MS,
+    onTimeout: (event) => {
+        if (processedEvents.has(event.id)) return [];
+        processedEvents.add(event.id);
+        pruneProcessedEvents();
+        console.log(`⏰ ${event.is_review ? "Review" : "Event"} ${event.id} timed out waiting for end, sending the clip so far`);
+        return processEvent({ ...event, end_time: Date.now() / 1000 });
+    },
+    onLateEnd: (event, handles) => processEvent(event, { handles, clipOnly: true }),
+});
 
 /**
  * Prune processed events set to prevent memory leak
@@ -86,29 +105,11 @@ function handleMqttEvent(payload) {
             firstLookSends.set(event.id, sendFirstLook(event));
         }
 
-        if (pendingEvents.has(event.id)) return;
-
-        // Start timeout — if "end" doesn't arrive, process with snapshot
-        const timer = setTimeout(() => {
-            if (processedEvents.has(event.id)) return;
-            pendingEvents.delete(event.id);
-            processedEvents.add(event.id);
-            pruneProcessedEvents();
-            console.log(`⏰ Event ${event.id} timed out waiting for end, processing now`);
-            event.end_time = event.start_time + 10;
-            processEvent(event);
-        }, EVENT_END_TIMEOUT_MS);
-
-        pendingEvents.set(event.id, { event, timer });
+        ends.wait(event);
     } else if (type === "end") {
+        // One that timed out: its clip so far is replaced with the whole one.
+        if (ends.end(event) === "late") return;
         if (processedEvents.has(event.id)) return;
-
-        // Clear pending timeout
-        const pending = pendingEvents.get(event.id);
-        if (pending) {
-            clearTimeout(pending.timer);
-            pendingEvents.delete(event.id);
-        }
 
         if (!isLabelAllowed(event)) return;
         if (!shouldAlertAnyGroup(event)) return;
@@ -206,28 +207,13 @@ function handleMqttReview(payload) {
             firstLookSends.set(event.id, sendFirstLook(event));
         }
 
-        if (pendingEvents.has(event.id)) return;
-
         // Wait for the review to close so the detection list is complete. If it
-        // never closes, fall back so an alert still goes out.
-        const timer = setTimeout(() => {
-            if (processedEvents.has(event.id)) return;
-            pendingEvents.delete(event.id);
-            processedEvents.add(event.id);
-            pruneProcessedEvents();
-            console.log(`⏰ Review ${event.id} timed out waiting for end, processing now`);
-            processEvent({ ...event, end_time: event.start_time + 10 });
-        }, EVENT_END_TIMEOUT_MS);
-
-        pendingEvents.set(event.id, { event, timer });
+        // doesn't close in time, the clip so far goes out (see ends.js).
+        ends.wait(event);
     } else if (type === "end") {
+        // One that timed out: its clip so far is replaced with the whole review's.
+        if (ends.end(event) === "late") return;
         if (processedEvents.has(event.id)) return;
-
-        const pending = pendingEvents.get(event.id);
-        if (pending) {
-            clearTimeout(pending.timer);
-            pendingEvents.delete(event.id);
-        }
 
         if (!isLabelAllowed(event)) return;
         if (!shouldAlertAnyGroup(event)) return;
@@ -305,27 +291,37 @@ async function sendFirstLook(event) {
  *
  * If a first-look still already went out, the clip REPLACES it via
  * editMessageMedia so the alert stays one message in the group.
+ *
+ * With `handles` (a late "end", see ends.js) it replaces the clip already on
+ * those messages instead; `clipOnly` then tries the clip alone, so a failed
+ * download leaves the clip so far rather than swapping it for a still, and the
+ * webhook isn't called a second time.
  * @param {Object} event
+ * @param {{handles?: Array, clipOnly?: boolean}} [opts]
+ * @returns {Promise<Array>} the messages the alert's media is on (empty if none)
  */
-async function processEvent(event) {
-    const handles = await (firstLookSends.get(event.id) || Promise.resolve([]));
-    firstLookSends.delete(event.id);
+async function processEvent(event, { handles: known, clipOnly = false } = {}) {
+    let handles = known;
+    if (!handles) {
+        handles = await (firstLookSends.get(event.id) || Promise.resolve([]));
+        firstLookSends.delete(event.id);
+    }
 
     const message = buildMessage(event, "final");
 
-    triggerWebhook(event);
+    if (!clipOnly) triggerWebhook(event);
 
-    const downloaders = getMediaDownloaders(event);
+    const downloaders = getMediaDownloaders(event).filter((d) => !clipOnly || d.label === "Video");
 
     for (const { download, fileName, label } of downloaders) {
         try {
             const buffer = await download();
             if (handles.length) {
-                if (await editMediaAlertInGroups(handles, buffer, message, fileName)) return;
+                if (await editMediaAlertInGroups(handles, buffer, message, fileName)) return handles;
                 console.log(`⚠️ ${label} downloaded but the edit was rejected, trying next...`);
             } else {
                 const sent = await sendMediaAlertToGroups(event, buffer, message, fileName);
-                if (sent.length) return;
+                if (sent.length) return sent;
                 console.log(`⚠️ ${label} downloaded but Telegram rejected it, trying next...`);
             }
         } catch (e) {
@@ -333,13 +329,18 @@ async function processEvent(event) {
         }
     }
 
+    if (clipOnly) {
+        console.log(`⚠️ Whole clip unavailable for ${event.id}: the clip so far stays`);
+        return handles;
+    }
     console.error("❌ All media types failed for event:", event.id);
     if (handles.length) {
         // The still is already in the group; say so rather than posting again.
         await editCaptionInGroups(handles, message + "\n⚠️ (Clip unavailable)");
-        return;
+        return handles;
     }
     await sendTextAlertToGroups(event, message + "\n⚠️ (No media available)");
+    return [];
 }
 
 /**
@@ -464,10 +465,7 @@ function printConfigSummary() {
 // Graceful shutdown
 function shutdown() {
     console.log("\n🛑 Shutting down...");
-    for (const [, { timer }] of pendingEvents) {
-        clearTimeout(timer);
-    }
-    pendingEvents.clear();
+    ends.clear();
     disconnect();
     process.exit(0);
 }
